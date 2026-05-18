@@ -1,4 +1,9 @@
-import { isBuiltInCatalogId, isPlaywrightCatalogItem, RouteId } from "@shared";
+import {
+  isBuiltInCatalogId,
+  isMetadataOnlyEdit,
+  isPlaywrightCatalogItem,
+  RouteId,
+} from "@shared";
 import type { FastifyRequest } from "fastify";
 import type { FastifyPluginAsyncZod } from "fastify-type-provider-zod";
 import { z } from "zod";
@@ -1669,6 +1674,41 @@ async function cascadeReinstallForCatalog(
 ): Promise<void> {
   const installedServers = await McpServerModel.findByCatalogId(catalogItem.id);
   if (installedServers.length === 0) return;
+
+  // Skip reinstall when the edit only touched metadata fields (currently
+  // just `description`). See `shared/catalog-runtime-fields.ts` for the
+  // canonical list.
+  //
+  // INTENTIONAL DESIGN TRADEOFF — bag-bearing catalogs always cascade:
+  // `originalCatalogItem` is `findById` with `expandSecrets: true`
+  // (route-wide default; the route body downstream needs expanded values
+  // for env-vault construction at line ~725 and userConfig diffing at
+  // line ~790). `Model.update` returns the unexpanded post-update row.
+  // For rows with `presetSecretId` / `clientSecretId` /
+  // `localConfigSecretId` set, the expanded-vs-unexpanded shapes differ
+  // in fields like `localConfig.environment[*].value` even when no user
+  // edit happened to those fields, so `isMetadataOnlyEdit` returns
+  // false and we fall through to cascade — the SAFE direction (pre-fix
+  // baseline). Non-bag catalogs hit the optimization cleanly.
+  //
+  // The frontend's `hasSecretBag` guard in `edit-catalog-dialog.tsx`
+  // mirrors this: it forces the cascade-confirm modal for bag rows so
+  // users see the same UX as before the fix. There is no path here to
+  // a MISSED reinstall — only paths to "modal/cascade fires when an
+  // optimized skip would also have been correct."
+  //
+  // A future symmetric fix could either (a) fetch a second copy of
+  // `originalCatalogItem` with `expandSecrets: false` solely for this
+  // comparison, or (b) normalize both snapshots before comparing. Both
+  // expand the surface area and need their own regression coverage;
+  // the current state is correct as-is.
+  if (isMetadataOnlyEdit(originalCatalogItem, catalogItem)) {
+    logger.info(
+      { catalogId: catalogItem.id, serverCount: installedServers.length },
+      "Catalog edit is metadata-only - skipping reinstall",
+    );
+    return;
+  }
 
   if (requiresNewUserInputForReinstall(originalCatalogItem, catalogItem)) {
     logger.info(

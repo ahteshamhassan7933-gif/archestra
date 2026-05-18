@@ -1,4 +1,4 @@
-import type { archestraApiTypes } from "@shared";
+import { type archestraApiTypes, isMetadataOnlyEdit } from "@shared";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import {
@@ -16,6 +16,9 @@ import { CascadeReinstallConfirmDialog } from "./cascade-reinstall-confirm-dialo
 import { McpCatalogForm } from "./mcp-catalog-form";
 import type { McpCatalogFormValues } from "./mcp-catalog-form.types";
 import { transformFormToApiData } from "./mcp-catalog-form.utils";
+
+type McpCatalogApiData =
+  archestraApiTypes.CreateInternalMcpCatalogItemData["body"];
 
 interface EditCatalogDialogProps {
   item: archestraApiTypes.GetInternalMcpCatalogResponses["200"][number] | null;
@@ -50,8 +53,8 @@ export function EditCatalogContent({
   onDirtyChange,
   submitRef,
 }: EditCatalogContentProps) {
-  const [pendingValues, setPendingValues] =
-    useState<McpCatalogFormValues | null>(null);
+  const [pendingApiData, setPendingApiData] =
+    useState<McpCatalogApiData | null>(null);
   const updateMutation = useUpdateInternalMcpCatalogItem();
 
   const { data: presets = [] } = useCatalogPresets(item.id);
@@ -61,8 +64,7 @@ export function EditCatalogContent({
     s.catalogId ? affectedCatalogIds.has(s.catalogId) : false,
   ).length;
 
-  const performSave = async (values: McpCatalogFormValues) => {
-    const apiData = transformFormToApiData(values);
+  const performSave = async (apiData: McpCatalogApiData) => {
     const { multitenant: _multitenant, ...updateData } = apiData;
 
     await updateMutation.mutateAsync({
@@ -75,12 +77,37 @@ export function EditCatalogContent({
     }
   };
 
+  // The backend's cascade gate sees `Model.update`'s raw row while the
+  // route fetched `originalCatalogItem` with `expandSecrets: true`. For
+  // rows that carry any secret bag pointer, the resulting
+  // `presetFieldValues` / `oauthConfig.client_secret` / etc. asymmetry
+  // makes the backend predicate fall through to the cascade even for
+  // description-only edits. The frontend's `item` is unexpanded list
+  // shape and `apiData` is PATCH-shaped, so the frontend predicate can
+  // wrongly return true and suppress the modal — leaving the user with
+  // no warning while the backend still reinstalls.
+  //
+  // Force the modal to show when the catalog has any secret pointer.
+  // Optimization still applies to clean catalogs (no bag).
+  const hasSecretBag = Boolean(
+    item.presetSecretId ?? item.clientSecretId ?? item.localConfigSecretId,
+  );
+
   const onSubmit = async (values: McpCatalogFormValues) => {
-    if (affectedServerCount > 0) {
-      setPendingValues(values);
+    // Skip the cascade-reinstall modal only when (a) there are no
+    // installs to reinstall, OR (b) the edit is purely metadata AND
+    // the catalog has no secret bag (so the backend's predicate will
+    // also see only a metadata diff). Everything else falls through
+    // to the modal.
+    const apiData = transformFormToApiData(values);
+    const skipModal =
+      affectedServerCount === 0 ||
+      (!hasSecretBag && isMetadataOnlyEdit(item, apiData));
+    if (!skipModal) {
+      setPendingApiData(apiData);
       return;
     }
-    await performSave(values);
+    await performSave(apiData);
   };
 
   return (
@@ -119,13 +146,13 @@ export function EditCatalogContent({
       />
 
       <CascadeReinstallConfirmDialog
-        open={pendingValues !== null}
-        onOpenChange={(v) => !v && setPendingValues(null)}
+        open={pendingApiData !== null}
+        onOpenChange={(v) => !v && setPendingApiData(null)}
         onConfirm={async () => {
-          if (!pendingValues) return;
-          const values = pendingValues;
-          setPendingValues(null);
-          await performSave(values);
+          if (!pendingApiData) return;
+          const apiData = pendingApiData;
+          setPendingApiData(null);
+          await performSave(apiData);
         }}
         isPending={updateMutation.isPending}
         serverCount={affectedServerCount}
